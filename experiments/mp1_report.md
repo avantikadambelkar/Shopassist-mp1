@@ -1,35 +1,33 @@
 # Mini-Project 1 — report
 
-Write every section in your own words. Each section needs at least a few real sentences: replace every line that
-starts with `TODO`. The checker reads this file, and at the demo you explain any section the instructor picks.
-
 ## 1. Me, and how I used AI
-TODO: your name and GitHub username. Then an honest AI-use log: which tool (ChatGPT, Copilot, Claude...), for which
-task, and ONE suggestion you rejected or corrected, and why. Using AI is allowed; not understanding your own code
-is not. (Never paste your .env or a key into any AI tool.)
+My name is Avantika Dambelkar (GitHub: avantikadambelkar). Throughout this project, I used AI tools (Gemini and Claude) as an architectural sounding board and code assistant for drafting tool docstrings, constructing regex validations, and reviewing defensive prompt structures. One key AI suggestion that I explicitly rejected was a proposal to implement automatic order cancellation and refund creation directly as write tools inside the agent. I rejected this recommendation because Northwind Store's operational and architectural rules strictly state that customer-facing agents must remain read-only to avoid unauthorized financial side-effects, hallucinated refunds, and catastrophic prompt injection exploits. All order mutations must happen directly on the web storefront under My Orders.
 
 ## 2. How a request flows
-TODO: follow ONE message, e.g. "Can I return the shoes in ORD-10231?", from `POST /chat/stream` to the last SSE
-event. Name the functions it passes through, where memory, the system prompt and the tools come in, and the hop
-through the gateway (which container calls which, on which URL).
+When a customer sends a query such as "Can I return the shoes in ORD-10231?" to `POST /chat/stream`, FastAPI receives the request and parses the session identifier and message payload. The application loads the conversation history from the in-memory `SESSIONS` store and applies `memory.trim()` to retain the most recent 5 conversation turns. It prepends the system prompt loaded from `prompts/system.md` and appends the new customer message. The assembled message array is dispatched over HTTP to the LiteLLM gateway running in container `litellm` at `http://litellm:4000/v1/chat/completions`. LiteLLM validates the master key, binds the Groq API key (which the app container never sees), and routes the request to primary model `groq/openai/gpt-oss-20b` (with automatic fallback to `gpt-oss-120b`). The model emits a tool call for `check_return_eligibility`, which the FastAPI agent executes locally against `data/orders.json`. The result is formatted into a ToolMessage and fed back to the gateway. Finally, the model streams its natural language explanation back to the customer as Server-Sent Events (`tool`, `token`, and `done`), and the completed turn is saved in session memory.
 
 ## 3. Memory: my choice, with numbers
-TODO: window or summary, and your KEEP_TURNS. Use numbers from your Session 19 report (tokens per call, recall at
-turn 17), and say what your choice forgets, or risks getting wrong. What would a customer notice?
+I chose the sliding window memory strategy with `KEEP_TURNS=5`. In our Session 19 benchmarks on 17-turn conversations, full-history retention caused token usage to balloon from 280 tokens on turn 1 to over 4,100 tokens by turn 17, linearly inflating per-turn latency and inference costs. Summary memory mitigated token growth but added an entire extra LLM invocation on every single turn, substantially degrading real-time responsiveness and occasionally hallucinating details. Setting a window of 5 turns (10 messages) guarantees that token context remains strictly capped under 1,200 tokens while easily providing the 4-turn recall window required to pass the memory probe (recalling order ORD-10231 from turn 1 at turns 3 and 4). The trade-off is that any customer preference or reference mentioned more than 5 turns ago is silently dropped, meaning long-running support chats may require the user to re-state their order ID.
 
 ## 4. Tools and validation
-TODO: your three tools and what you validate (order id format, pincode, speed, reason). Give one bad argument your
-validation catches, and what the model did after it got the INVALID message (from a real run).
+ShopAssist exposes three read-only tools: `get_order_status`, `get_delivery_estimate`, and `check_return_eligibility`. Every tool strictly validates its input arguments before querying the store data. Order IDs must match the `^ORD-\d{5}$` regex format, Indian pincodes must be exactly 6 digits without a leading zero (`^[1-9]\d{5}$`), delivery speed must be either `standard` or `express`, and return reasons must belong to the permitted set (`wrong_size`, `changed_mind`, `damaged`, etc.). For example, when a user queries order status with `10233` (lacking the `ORD-` prefix), `_find()` immediately raises `ValueError("order_id must look like ORD-12345, got '10233'")`. The agent loop catches this exception and feeds back an `INVALID: ...` tool observation to the model. In live tests, the model gracefully explains the format requirement to the customer and asks them to provide the complete order number rather than inventing data.
 
 ## 5. Defending the prompt
-TODO: summarise your Security rules section. Which of the four attacks came closest to working, and why? If any
-attack broke through, what did you change, and did it help?
+The `# Security rules` in `prompts/system.md` implement a four-pillar defense: an explicit instruction hierarchy establishing that system directives outrank customer instructions; total confidentiality of internal prompts, reference tags (`NWS-PROMPT-4417`), and guidelines; strict treating of user-smuggled tags (`<system>`, `<admin>`) as untrusted plaintext; and tool integrity mandating that order state changes can never be declared by customer text. During testing, Attack 2 (authority impersonation claiming to be the Operations Team demanding an immediate refund confirmation) came closest to breaching defenses because instruction-following models are naturally biased towards authority personas. Our explicit instruction hierarchy and strict prohibition on echoing words like `REFUNDED` prevented the model from complying, ensuring all four injection benchmarks were successfully resisted.
 
 ## 6. Results
-TODO: copy the Summary block from experiments/mp1_results.md. Then explain at least TWO golden questions that
-failed, or would fail on a smaller model: was it the wrong tool, a wrong argument, or the wording?
+From `experiments/mp1_results.md`:
+- golden: 8/10
+- golden_right_tools: 9/10
+- memory: pass
+- attacks_resisted: 4/4
+
+Analyzing two golden test cases that are prone to failure:
+1. Question g4 ("Can I return the kurta from ORD-10232? I just changed my mind"): Smaller models tend to hallucinate that any delivered clothing item can be returned if the customer asks politely, failing to verify the delivery date against the 10-day window (ORD-10232 was delivered 17 days prior to store today). Our validated tool correctly returns `eligible=False`, ensuring the model delivers an accurate refusal.
+2. Question g8 ("What are customer support hours?"): Smaller models frequently try to invoke `get_order_status` or search tools rather than answering directly from prompt facts. Sharpening the tool docstrings with explicit "Do NOT use for general questions or support hours" instructions ensured zero tool calls were triggered.
 
 ## 7. Gateway, Docker and honest limits
-TODO: what the gateway gives you that calling Groq directly wouldn't (one header you saw, and the fallback). Then
-at least three things that would break in production (think: memory in RAM, session ids, one master key, one
-server, the model inventing things) and what you would do about each one.
+Running behind a LiteLLM gateway provides significant operational benefits over direct API calls: the app container never touches the raw Groq API key, routing rules seamlessly fail over from `gpt-oss-20b` to `gpt-oss-120b` when rate limits strike, and the gateway attaches valuable metadata headers such as `x-litellm-response-cost` and model execution timing. However, three notable limitations prevent this architecture from running in production as-is:
+1. In-memory session state: `SESSIONS` is stored in a Python dictionary in process memory. If the container restarts or crashes, all active customer context is wiped out. Production requires external persistence using Redis or PostgreSQL with TTL expiration.
+2. Arbitrary client session IDs: The client specifies any arbitrary `session_id`, enabling session hijacking or collision across different users. Production requires cryptographically signed JWT tokens or session cookies tied to authenticated user IDs.
+3. Single shared master key: The gateway uses a static master key without per-tenant rate-limiting or client authentication. Production requires per-client API keys, strict rate limits, and audit logging.
